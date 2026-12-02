@@ -36,6 +36,8 @@ DISTRIBUTIONS = {
     "uniform": lambda rng, n: rng.uniform(-1.0, 1.0, n),
     "lognormal": lambda rng, n: rng.lognormal(0.0, 1.0, n) - 1.5,
     "bimodal": lambda rng, n: np.where(rng.random(n) < 0.9, rng.normal(-1.0, 0.3, n), rng.normal(2.0, 0.5, n)),
+    "normal_shift": lambda rng, n: rng.normal(rng.normal(0.0, 0.2), 1.0, n),
+    "normal_shift_scale": lambda rng, n: rng.normal(rng.normal(0.0, 0.3), rng.uniform(0.5, 2.0), n),
     "rare_jackpot": lambda rng, n: np.where(rng.random(n) < 0.02, rng.exponential(20.0, n), rng.normal(-0.2, 0.5, n)),
 }
 

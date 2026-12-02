@@ -19,18 +19,36 @@ Only the standard library is used. State resets whenever a new game starts.
 from bisect import bisect_right, insort
 import math
 
+_INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
+_SQRT2 = math.sqrt(2.0)
+
+
+def _normal_tail(mu, sigma, theta):
+    # E[(X - theta)^+] for X ~ N(mu, sigma^2).
+    if sigma <= 0.0:
+        return max(mu - theta, 0.0)
+    z = (theta - mu) / sigma
+    return sigma * math.exp(-0.5 * z * z) * _INV_SQRT_2PI + (mu - theta) * 0.5 * math.erfc(z / _SQRT2)
+
 
 class AdaptiveStopping:
-    def __init__(self, warmup=10, horizon_cap=None):
+    def __init__(self, warmup=3, horizon_cap=None, parametric_weight=150.0):
         # warmup: minimum number of observed rewards before any acceptance.
         # horizon_cap: optional cap on the recursion length; the threshold
         # converges to its stationary value far from the end of the game.
         self.warmup = int(warmup)
         self.horizon_cap = horizon_cap
+        # parametric_weight k: blend a normal fit (mean and spread of the
+        # observed rewards) with the raw empirical law, weight k / (k + m)
+        # after m rewards. Two moments settle long before a whole
+        # distribution does, and the empirical law takes over later.
+        self.parametric_weight = float(parametric_weight)
         self.reset()
 
     def reset(self):
         self.sorted_rewards = []
+        self.total = 0.0
+        self.total_sq = 0.0
         self.suffix = [0.0]
         self.suffix_size = 0
         self.last_t = None
@@ -39,6 +57,8 @@ class AdaptiveStopping:
     def observe(self, reward):
         if math.isfinite(reward):
             insort(self.sorted_rewards, reward)
+            self.total += reward
+            self.total_sq += reward * reward
 
     def _refresh_suffix(self):
         rewards = self.sorted_rewards
@@ -64,11 +84,19 @@ class AdaptiveStopping:
         gap = lockout + 1
         values = [0.0] * steps
         previous = 0.0
+        weight = self.parametric_weight / (self.parametric_weight + count) if self.parametric_weight > 0 else 0.0
+        if weight > 0.0:
+            mu = self.total / count
+            variance = (self.total_sq - count * mu * mu) / (count - 1) if count > 1 else 0.0
+            sigma = math.sqrt(max(variance, 0.0))
         for k in range(1, steps):
             base = values[k - gap] if k > gap else 0.0
             theta = previous - base
             index = bisect_right(rewards, theta)
-            previous += (suffix[index] - theta * (count - index)) * inverse
+            gain = (suffix[index] - theta * (count - index)) * inverse
+            if weight > 0.0:
+                gain = weight * _normal_tail(mu, sigma, theta) + (1.0 - weight) * gain
+            previous += gain
             values[k] = previous
         return values[steps - 1] - (values[steps - gap] if steps > gap else 0.0)
 
