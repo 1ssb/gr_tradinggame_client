@@ -27,7 +27,9 @@ The shared team name is `SSBKNB`. Store its privately shared credentials in the 
 
 The validation script checks the exact seven-argument signature and explicit strategy imports. It exercises both the callable/cloudpickle test route and the source-text route used for submission, checks adapter state, decodes the source payload, and executes a complete deterministic 2,000-call timing trace. It also runs `submit.py` with synthetic configuration and mocked HTTP, validating the source payload without contacting the game server or using real credentials.
 
-These are compatibility and timing checks. They do not score a strategy against the actual game, establish its reward distribution, or demonstrate an improvement over the starter. The checked-in `solution.py` remains the unchanged always-accept baseline.
+These are compatibility and timing checks. They do not score a strategy against the actual game or establish its reward distribution. The original always-accept baseline is preserved at commit `abdff756856cc20120e64c73362e2861a5293ff1`; `solution.py` now contains the history-adaptive Gamma/empirical-tail candidate.
+
+The candidate learns from all finite offers, including locked rounds. It blends a fitted positive Gamma tail with the empirical tail, computes the opportunity cost of lockout, and uses a finite-horizon correction near the end. Its imports are only `math` and `bisect` from the standard library. Local source-wrapper validation measured 0.307 ms per call, below the 15 ms local target. The paired synthetic benchmark is reproducible with `python analysis/benchmark_challenge1.py --seeds 8 --output artifacts/challenge1_benchmark.json`; those synthetic results are conditional on independent full payouts and the modeled lockout convention.
 
 ## First-challenge method
 

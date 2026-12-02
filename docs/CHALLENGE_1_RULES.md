@@ -30,7 +30,7 @@ Use Python 3.11 or newer and `uv` as instructed in the README; the package metad
 
 The documented server budget is 60 seconds per team per game; a team exceeding it is benched for the remainder of that game. The local game-like check requires an average below 15 ms per call. Passing it does not verify timing on the server. Source: [runtime requirements](../README.md#L35-L43).
 
-The current checked-in baseline appends every observed reward to `history` and unconditionally returns `True`, including while locked. It is a starter implementation, with no competitive-performance evidence in this repository. Source: [solution.py](../solution.py#L1-L24).
+The original starter at commit `abdff756856cc20120e64c73362e2861a5293ff1` appends every observed reward to `history` and unconditionally returns `True`, including while locked. The current candidate uses a history-adaptive Gamma/empirical tail and opportunity-cost threshold; its score model remains conditional on the payoff and timing assumptions recorded here. The public portal observed on 2 December labels Round 1 as exponential with mean 10 and identifies best score as the ranking objective. That portal label is separate evidence from the client README.
 
 ## Local harness behavior, not additional game rules
 
