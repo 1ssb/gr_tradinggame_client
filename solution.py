@@ -16,13 +16,19 @@ Each round the policy
    recursion on the empirical law of y to price the lockout,
        V_k = V_{k-1} + E[(Y - theta_k)^+],  theta_k = V_{k-1} - V_{k-L-1};
 4. accepts iff x * q > theta_n, where q is the product over free teams of
-   (1 - p_j(x)).
+   (1 - p_j(x));
+5. breaks ties with rivals that think alike: teams that collided with our
+   last acceptance and are free now are "twins" whose lock cycle is in step
+   with ours. With n twins, a passing decision is kept with probability
+   1 / (1 + n) (twins are left out of q), which knocks the cycles apart.
 
 With no other teams this reduces to the Round 2 rule. Standard library only.
 """
 
 from bisect import bisect_right, insort
 import math
+import os
+import random
 
 
 def _number(value, default):
@@ -40,6 +46,7 @@ class CollisionAware:
         self.k_pool = int(pooled_neighbours)
         self.m = float(prior_weight)
         self.horizon_cap = int(horizon_cap)
+        self.rng = random.Random(int.from_bytes(os.urandom(8), "big") ^ id(self))
         self.reset()
 
     def reset(self):
@@ -56,6 +63,9 @@ class CollisionAware:
         self.offset_votes = [0, 0] # lock flag of round u is flag[u - 1 + d], d in {0, 1}
         self.finalized = 0         # rounds whose uncontested value is recorded
         self.y_sorted, self.suffix, self.suffix_size = [], [0.0], -1
+        self.pending = None        # (round, score before) of our last acceptance
+        self.my_last = None        # round of our last acceptance
+        self.my_last_collided = False
 
     # ---------- bookkeeping of other teams ----------
     def _offset(self):
@@ -149,13 +159,19 @@ class CollisionAware:
             lo, hi = max(0, hi - k), min(n, lo + k)
         return sum(labels[lo:hi]), hi - lo
 
-    def _clear_probability(self, t, x, lockout):
+    def _twins(self, t, lockout):
+        if not self.my_last_collided or self.my_last is None:
+            return set()
+        return {j for j in range(self.n_teams or 0)
+                if self.my_last in self.accepts[j] and self.last_accept[j] + lockout < t}
+
+    def _clear_probability(self, t, x, lockout, skip=()):
         pooled_hits, pooled_n = self._rate(self.pool_keys, self.pool_labels, x, self.k_pool)
         pooled = (pooled_hits + 0.5) / (pooled_n + 1.0) if pooled_n else 0.5
         q = 1.0
         for j in range(self.n_teams or 0):
-            if self.last_accept[j] + lockout >= t:
-                continue  # known to be locked now
+            if self.last_accept[j] + lockout >= t or j in skip:
+                continue  # known to be locked now, or a twin handled by the coin
             hits, n = self._rate(self.keys[j], self.labels[j], x, self.k)
             p = (hits + self.m * pooled) / (n + self.m)
             q *= 1.0 - min(max(p, 0.0), 1.0)
@@ -189,11 +205,11 @@ class CollisionAware:
     # ---------- entry point ----------
     def play(self, reward, lockout, t, T, your_score, other_scores, is_locked):
         try:
-            return self._play(reward, lockout, t, T, other_scores, is_locked)
+            return self._play(reward, lockout, t, T, your_score, other_scores, is_locked)
         except Exception:
             return False
 
-    def _play(self, reward, lockout, t, T, other_scores, is_locked):
+    def _play(self, reward, lockout, t, T, your_score, other_scores, is_locked):
         x = _number(reward, None)
         t = int(_number(t, (self.last_t or 0) + 1))
         if self.last_t is not None and (t <= self.last_t or t <= 1):
@@ -203,15 +219,31 @@ class CollisionAware:
             self.rewards[t] = x
         lockout = int(max(0.0, min(_number(lockout, 15.0), 1e6)))
         self._ingest(t, other_scores)
+        score = _number(your_score, None)
+        if self.pending is not None and score is not None and t == self.pending[0] + 1:
+            self.my_last_collided = abs(score - self.pending[1]) <= 1e-12
+            self.pending = None
         if is_locked or x is None or x <= 0:
             return False
+        twins = self._twins(t, lockout)
+        decision = self._decide(x, lockout, t, T, twins)
+        if decision and twins and self.rng.random() >= 1.0 / (1.0 + len(twins)):
+            decision = False
+        if decision:
+            self.my_last = t
+            self.my_last_collided = False
+            if score is not None:
+                self.pending = (t, score)
+        return decision
+
+    def _decide(self, x, lockout, t, T, twins):
         T = _number(T, None)
         remaining = self.horizon_cap if T is None or t > T else int(T) - t + 1
         if remaining <= 1:
-            return bool(x * self._clear_probability(t, x, lockout) > 0)
+            return bool(x * self._clear_probability(t, x, lockout, twins) > 0)
         if len(self.y_sorted) < self.warmup:
             return False
-        q = self._clear_probability(t, x, lockout)
+        q = self._clear_probability(t, x, lockout, twins)
         return bool(x * q > self._threshold(remaining, lockout))
 
 
