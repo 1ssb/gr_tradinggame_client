@@ -40,7 +40,7 @@ def _number(value, default):
 
 
 class CollisionAware:
-    def __init__(self, warmup=30, neighbours=25, pooled_neighbours=100, prior_weight=4.0, horizon_cap=2000, spite=0.0, keep_floor=0.0):
+    def __init__(self, warmup=30, neighbours=25, pooled_neighbours=100, prior_weight=2.0, horizon_cap=2000, spite=0.0, keep_floor=0.0):
         self.warmup = int(warmup)
         self.k = int(neighbours)
         self.k_pool = int(pooled_neighbours)
@@ -66,6 +66,7 @@ class CollisionAware:
         self.keys = []             # per team: sorted rewards from free rounds
         self.labels = []           # per team: 1 if accepted, aligned with keys
         self.pool_keys, self.pool_labels = [], []
+        self.prev_scores = None
         self.offset_votes = [0, 0] # lock flag of round u is flag[u - 1 + d], d in {0, 1}
         self.finalized = 0         # rounds whose uncontested value is recorded
         self.y_sorted, self.suffix, self.suffix_size = [], [0.0], -1
@@ -79,10 +80,48 @@ class CollisionAware:
     def _lock(self, j, u):
         return self.flags[j].get(u - 1 + self._offset())
 
+    def _align(self, other_scores):
+        # Re-identify teams by score: under exclusive claim at most one score
+        # changes per round, so unchanged scores pin identities even if the
+        # server reorders the list. A stable order maps to itself.
+        n = len(other_scores)
+        scores = []
+        for entry in other_scores:
+            try:
+                scores.append(_number(entry[0], None))
+            except (TypeError, IndexError):
+                scores.append(None)
+        prev = self.prev_scores
+        if prev is None or len(prev) != n:
+            self.prev_scores = [0.0 if v is None else v for v in scores]
+            return list(other_scores)
+        out = [None] * n
+        left = []
+        for i in range(n):
+            if scores[i] is not None and abs(scores[i] - prev[i]) < 1e-9:
+                out[i] = i
+            else:
+                left.append(i)
+        for i in list(left):
+            for j in range(n):
+                if out[j] is None and scores[i] is not None and abs(scores[i] - prev[j]) < 1e-9:
+                    out[j] = i
+                    left.remove(i)
+                    break
+        for i in left:
+            for j in range(n):
+                if out[j] is None:
+                    out[j] = i
+                    break
+        aligned = [other_scores[i] for i in out]
+        self.prev_scores = [prev[j] if scores[out[j]] is None else scores[out[j]] for j in range(n)]
+        return aligned
+
     def _ingest(self, t, other_scores):
         r = t - 1
         if r < 1 or not isinstance(other_scores, (list, tuple)):
             return
+        other_scores = self._align(other_scores)
         if self.n_teams != len(other_scores):
             if self.n_teams is not None:
                 return  # team list changed mid-game; keep what we have
