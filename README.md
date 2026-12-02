@@ -67,3 +67,13 @@ Your password is set on your first submission. All future submissions for that t
 | `your_score` | `float` | Your cumulative score so far at round $t-1$ |
 | `other_scores` | `list[tuple[float, bool]]` | List of `(score, is_locked)` tuples for other teams at round $t-1$ (empty `[]` on round 1) |
 | `is_locked` | `bool` | Whether you are currently locked out this round |
+
+## Team preparation: Challenge 1
+
+See the [environment and collaboration guide](docs/SETUP.md) and the [Challenge 1 rule ledger](docs/CHALLENGE_1_RULES.md). Run the complete offline environment check with:
+
+```bash
+uv run --locked --python 3.11 python scripts/check_environment.py
+```
+
+This checks both client execution paths and a mocked submission payload without contacting the server. Strategy code remains limited to the standard library, NumPy and pandas. Keep candidate work on separate branches, share comparable results before merging, and treat live submission as a later step.

@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .venv/
+artifacts/
+.cache/
+config.local.json
