@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 import unittest
 
-from solution import _Adaptive, _Model, _gamma_q
+from analysis.adaptive_gamma_policy import _Adaptive, _Model, _gamma_q
 
 
 class AdaptiveCandidateTests(unittest.TestCase):
