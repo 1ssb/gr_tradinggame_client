@@ -41,15 +41,23 @@ def bot(kind, seed):
             return reward > 0
         if kind == "pro":
             return reward > 0.6
+        if kind.startswith("t"):
+            return reward > float(kind[1:])
         return rng.random() < 0.5
     return play
 
 
 def make(kind, seed):
+    if kind.startswith("t"):
+        return bot(kind, seed)
     if kind == "naive":
         return R2.AdaptiveStopping().play
     if kind == "aware":
         return R3.CollisionAware().play
+    if kind.startswith("keep"):
+        return R3.CollisionAware(keep_floor=float(kind[4:])).play
+    if kind.startswith("spite"):
+        return R3.CollisionAware(spite=float(kind[5:] or 1.0)).play
     return bot(kind, seed)
 
 
@@ -85,21 +93,21 @@ def main():
     parser.add_argument("--games", type=int, default=30)
     parser.add_argument("--flags", default="A")
     parser.add_argument("--field", default="greedy,novice,pro,random,naive,naive,naive,naive,naive,naive")
+    parser.add_argument("--law", default="normal")
+    parser.add_argument("--candidates", default="aware,naive")
     args = parser.parse_args()
     field = args.field.split(",")
-    gains, aware_s, naive_s, aware_c, naive_c = [], [], [], [], []
-    for g in range(args.games):
-        rewards = np.random.default_rng(g).normal(0.0, 1.0, 2000)
-        s_aware, c_aware = game(field + ["aware"], rewards, args.flags)
-        s_naive, c_naive = game(field + ["naive"], rewards, args.flags)
-        aware_s.append(s_aware[-1]); naive_s.append(s_naive[-1])
-        aware_c.append(c_aware[-1]); naive_c.append(c_naive[-1])
-        gains.append(s_aware[-1] - s_naive[-1])
-    se = statistics.stdev(gains) / len(gains) ** 0.5
-    print(f"flags={args.flags} field={args.field} games={args.games}")
-    print(f"  aware  mean {statistics.mean(aware_s):8.2f}  max {max(aware_s):8.2f}  collisions {statistics.mean(aware_c):5.1f}")
-    print(f"  naive  mean {statistics.mean(naive_s):8.2f}  max {max(naive_s):8.2f}  collisions {statistics.mean(naive_c):5.1f}")
-    print(f"  gain   {statistics.mean(gains):+8.2f} +- {se:.2f}")
+    print(f"flags={args.flags} law={args.law} field={args.field} games={args.games}")
+    for cand in args.candidates.split(","):
+        mine, coll, margin, first = [], [], [], 0
+        for g in range(args.games):
+            rng = np.random.default_rng(g)
+            rewards = rng.exponential(10.0, 2000) if args.law == "exp10" else rng.normal(0.0, 1.0, 2000)
+            scores, collisions = game(field + [cand], rewards, args.flags)
+            mine.append(scores[-1]); coll.append(collisions[-1])
+            best_rival = max(scores[:-1])
+            margin.append(scores[-1] - best_rival); first += scores[-1] > best_rival
+        print(f"  {cand:10s} mean {statistics.mean(mine):8.1f}  vs best rival {statistics.mean(margin):+8.1f}  first {first}/{args.games}  collisions {statistics.mean(coll):5.1f}")
 
 
 if __name__ == "__main__":
