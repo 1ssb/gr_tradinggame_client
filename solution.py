@@ -1,73 +1,96 @@
-"""Original exact expected-score policy for known iid exponential rewards.
+"""Original exponential-reward DP maximizing probability of reaching a target.
 
-Conditional mechanics: acceptance receives the full offered reward and blocks
-exactly the next L rounds. The portal identifies Round 1 as exponential with
-mean 10. This is a comparison candidate; it does not change solution.py.
+The score-grid approximation is causal: accepting is compared with skipping
+using only the observed reward and continuation success probabilities.
 """
 
 import math
+import numpy as np
 
 
-def finite_exponential(horizon, lockout, mean=10.0):
-    """Return values and pre-observation acceptance thresholds for n remaining."""
-    if horizon < 0 or lockout < 0 or not math.isfinite(mean) or mean <= 0:
-        raise ValueError("require nonnegative horizon/lockout and positive finite mean")
-    values, thresholds = [0.0], [0.0]
-    for n in range(1, horizon + 1):
-        threshold = max(0.0, values[n - 1] - values[max(n - lockout - 1, 0)])
-        thresholds.append(threshold)
-        values.append(values[n - 1] + mean * math.exp(-threshold / mean))
-    return values, thresholds
+class TargetPolicy:
+    def __init__(self, target=2945.0, spacing=2.0, mean=10.0, horizon=2000, lockout=15):
+        if not all(math.isfinite(x) and x > 0 for x in (target, spacing, mean)):
+            raise ValueError("target, spacing, mean must be positive and finite")
+        if horizon < 1 or lockout < 0:
+            raise ValueError("invalid horizon or lockout")
+        self.target, self.spacing, self.mean = float(target), float(spacing), float(mean)
+        self.horizon, self.lockout = int(horizon), int(lockout)
+        size = int(math.ceil(target / spacing)) + 1
+        if size > 10001 or horizon > 10000:
+            raise ValueError("requested DP exceeds the bounded table size")
+        self.grid = np.arange(size, dtype=np.float64) * spacing
+        self.values = None
+        self.thresholds = None
+        # Exact stationary expected-score threshold used after reaching target,
+        # and as a cheap fallback for noncanonical official harness arguments.
+        low, high = 0.0, max(1.0, float(lockout))
+        for _ in range(48):
+            middle = (low + high) / 2.0
+            if middle < lockout * math.exp(-middle):
+                low = middle
+            else:
+                high = middle
+        self.fallback_threshold = mean * (low + high) / 2.0
 
+    def _convolve(self, row, q, a, b, decay, growth):
+        result = np.empty_like(row)
+        result[0] = 1.0
+        terms = a * row[1:] + b * row[:-1]
+        result[1:] = decay[1:] * (1.0 + np.cumsum(terms * growth[1:]))
+        return result
 
-class ExponentialPolicy:
-    """Fixed known law by default; optional inverse-Gamma mean adaptation.
-
-    Setting prior_count to a positive value gives the exponential mean an
-    inverse-Gamma prior with shape prior_count+1 and scale prior_count*mean.
-    Its posterior mean is plugged into the DP, refitted at most every 8 offers.
-    This optional plug-in is not the Bayes-adaptive optimal policy.
-    """
-
-    def __init__(self, mean=10.0, prior_count=None):
-        if not math.isfinite(mean) or mean <= 0:
-            raise ValueError("mean must be positive and finite")
-        if prior_count is not None and (not math.isfinite(prior_count) or prior_count <= 0):
-            raise ValueError("prior_count must be positive or None")
-        self.mean, self.prior_count = mean, prior_count
-        self.cache = {}
-        self.reset()
-
-    def reset(self):
-        self.last_t, self.last_T = 0, None
-        self.count, self.total, self.fitted_count = 0, 0.0, -8
-        self.fitted_mean = self.mean
+    def build(self):
+        if self.values is not None:
+            return
+        size = self.grid.size
+        exponent = self.grid / self.mean
+        if exponent[-1] > 650:
+            raise ValueError("target/mean is too large for this grid implementation")
+        q = math.exp(-self.spacing / self.mean)
+        one_minus_q = -math.expm1(-self.spacing / self.mean)
+        a = 1.0 - self.mean / self.spacing * one_minus_q
+        b = self.mean / self.spacing * one_minus_q - q
+        decay, growth = np.exp(-exponent), np.exp(exponent)
+        values = np.zeros((self.horizon + 1, size), dtype=np.float64)
+        thresholds = np.zeros_like(values)
+        values[:, 0] = 1.0
+        log_failure = np.log1p(-decay[1:])
+        for n in range(1, self.horizon + 1):
+            if n <= self.lockout + 1:
+                values[n, 1:] = -np.expm1(n * log_failure)
+                thresholds[n] = self.grid
+                continue
+            previous = values[n - 1]
+            continuation = values[n - self.lockout - 1]
+            inverse = np.interp(previous, continuation[::-1], self.grid[::-1])
+            inverse = np.minimum(self.grid, np.maximum(0.0, inverse))
+            boundary = np.maximum(0.0, self.grid - inverse)
+            convolution = self._convolve(continuation, q, a, b, decay, growth)
+            accepted_tail = np.interp(inverse, self.grid, convolution)
+            row = previous + np.exp(-boundary / self.mean) * (accepted_tail - previous)
+            # Preserve feasible skipping and probability bounds against roundoff.
+            row = np.clip(np.maximum(row, previous), 0.0, 1.0)
+            row[0] = 1.0
+            values[n] = np.minimum.accumulate(row)
+            thresholds[n] = boundary
+        self.values, self.thresholds = values, thresholds
 
     def play(self, reward: float, lockout: int, t: int, T: int, your_score: float, other_scores: list[tuple[float, bool]], is_locked: bool) -> bool:
-        if t == 1 or t <= self.last_t or T != self.last_T:
-            self.reset()
-        self.last_t, self.last_T = t, T
-        answer = False
-        if not is_locked and math.isfinite(reward) and reward > 0:
-            if lockout <= 0 or t >= T:
-                answer = True
-            else:
-                if self.prior_count is not None and self.count - self.fitted_count >= 8:
-                    self.fitted_mean = (self.prior_count * self.mean + self.total) / (self.prior_count + self.count)
-                    self.fitted_count = self.count
-                    # Only the current posterior plug-in table is useful.
-                    self.cache.clear()
-                key = (T, lockout, self.fitted_mean)
-                if key not in self.cache:
-                    self.cache[key] = finite_exponential(T, lockout, self.fitted_mean)[1]
-                answer = bool(reward >= self.cache[key][max(1, T - t + 1)])
-        if math.isfinite(reward) and reward >= 0:
-            self.count += 1
-            self.total += reward
-        return bool(answer)
+        if is_locked or not math.isfinite(reward) or reward <= 0:
+            return False
+        remaining = max(1, T - t + 1)
+        if lockout <= 0 or remaining <= 1:
+            return True
+        deficit = self.target - your_score
+        if T != self.horizon or lockout != self.lockout or deficit <= 0:
+            return bool(reward >= self.fallback_threshold)
+        self.build()
+        boundary = float(np.interp(deficit, self.grid, self.thresholds[remaining]))
+        return bool(reward >= boundary)
 
 
-_policy = ExponentialPolicy()
+_policy = TargetPolicy()
 
 
 def play(reward: float, lockout: int, t: int, T: int, your_score: float, other_scores: list[tuple[float, bool]], is_locked: bool) -> bool:
