@@ -37,6 +37,11 @@ DISTRIBUTIONS = {
     "lognormal": lambda rng, n: rng.lognormal(0.0, 1.0, n) - 1.5,
     "bimodal": lambda rng, n: np.where(rng.random(n) < 0.9, rng.normal(-1.0, 0.3, n), rng.normal(2.0, 0.5, n)),
     "rare_jackpot": lambda rng, n: np.where(rng.random(n) < 0.02, rng.exponential(20.0, n), rng.normal(-0.2, 0.5, n)),
+    # Non-stationary laws (Round 3 hedges). Changes are laid out over the n
+    # draws, so the oracle's reference sample is the pooled law of the game.
+    "drift_up": lambda rng, n: rng.normal(0.0, 1.0, n) + np.linspace(-1.0, 1.0, n),
+    "switch_down": lambda rng, n: rng.normal(0.0, 1.0, n) + np.where(np.arange(n) < n // 2, 0.5, -0.5),
+    "switch_scale": lambda rng, n: rng.normal(0.0, 1.0, n) * np.where(np.arange(n) < n // 2, 1.0, 3.0),
 }
 
 
@@ -78,8 +83,8 @@ class Oracle:
 
 
 def _worker(job):
-    family, seeds, variants, T, lockout = job
-    solution = load_module(REPOSITORY / "rounds" / "round2" / "solution.py", "round2_solution")
+    family, seeds, variants, T, lockout, solution_path = job
+    solution = load_module(Path(solution_path), "candidate_solution")
     rng_reference = np.random.default_rng(12345)
     oracle = Oracle(solution, DISTRIBUTIONS[family](rng_reference, 100_000))
     rows = []
@@ -107,6 +112,12 @@ def summarise(rows):
         values = np.array([row[label] for row in rows])
         out[label]["mean_gap_to_oracle"] = float((values - oracle).mean())
         out[label]["gap_se"] = float((values - oracle).std(ddof=1) / math.sqrt(len(rows)))
+    first = [label for label in labels if label != "oracle"][0]
+    base = np.array([row[first] for row in rows])
+    for label in labels:
+        diff = np.array([row[label] for row in rows]) - base
+        out[label]["pct_vs_first"] = float(100 * diff.mean() / abs(base.mean()))
+        out[label]["pct_vs_first_se"] = float(100 * diff.std(ddof=1) / math.sqrt(len(rows)) / abs(base.mean()))
     return out
 
 
@@ -118,6 +129,7 @@ def main():
     parser.add_argument("--T", type=int, default=2000)
     parser.add_argument("--lockout", type=int, default=15)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--solution", type=Path, default=REPOSITORY / "rounds" / "round2" / "solution.py")
     parser.add_argument("--output", type=Path, default=REPOSITORY / "artifacts" / "round2_benchmark.json")
     args = parser.parse_args()
     variants = json.loads(args.variants)
@@ -126,7 +138,7 @@ def main():
     for family in args.families:
         seeds = list(range(args.games))
         for c in range(chunks):
-            jobs.append((family, seeds[c::chunks], variants, args.T, args.lockout))
+            jobs.append((family, seeds[c::chunks], variants, args.T, args.lockout, str(args.solution)))
     started = time.time()
     results = {}
     with ProcessPoolExecutor(max_workers=args.workers or None) as pool:
@@ -144,6 +156,11 @@ def main():
             r = report[family][label]
             cells.append(f"{r['mean']:9.2f} ({r['mean_gap_to_oracle']:+6.2f}±{r['gap_se']:.2f})")
         print(f"{family:14s} " + " ".join(f"{c:>22s}" for c in cells))
+    print(f"\npercent change in mean score versus {labels[1]} (paired, +- 1 se)")
+    print(f"{'family':14s} " + " ".join(f"{label:>16s}" for label in labels[2:]))
+    for family in args.families:
+        cells = [f"{report[family][l]['pct_vs_first']:+6.2f}±{report[family][l]['pct_vs_first_se']:.2f}" for l in labels[2:]]
+        print(f"{family:14s} " + " ".join(f"{c:>16s}" for c in cells))
     print(f"elapsed {time.time() - started:.1f}s")
 
 
