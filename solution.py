@@ -1,33 +1,28 @@
-"""Round 3 strategy: distribution-free adaptive optimal stopping, hardened.
+"""Round 3 strategy: collision-aware adaptive stopping.
 
-This is the Round 2 rule with cheap safeguards for unknown Round 3 changes.
-Every reward is observed, including rounds spent in lockout, and the empirical
-law of the most recent `window` rewards is treated as the reward law. With n
-rounds remaining (current round included), lockout L, and V_k the value of k
-remaining rounds while free,
+Collision rule: if two or more teams accept the same round, nobody is paid and
+every acceptor is still locked out. A reward x is therefore worth x * q, where
+q is the chance that no other free team accepts it this round.
 
-    V_k = V_{k-1} + E[(X - theta_k)^+],   theta_k = V_{k-1} - V_{k-L-1},
+Each round the policy
+1. reads other teams' (score, is_locked) from round t-1 and infers, per team,
+   which rounds it accepted (a rising lock flag, or a score jump equal to that
+   round's reward) and whether it is free now;
+2. learns per team how likely it is to accept a reward of size x, from the
+   rounds in which that team was free (nearest rewards by rank, shrunk toward
+   all teams pooled);
+3. records the uncontested value of every past round, y_s = x_s if no other
+   team accepted round s and 0 otherwise, and runs the usual finite-horizon
+   recursion on the empirical law of y to price the lockout,
+       V_k = V_{k-1} + E[(Y - theta_k)^+],  theta_k = V_{k-1} - V_{k-L-1};
+4. accepts iff x * q > theta_n, where q is the product over free teams of
+   (1 - p_j(x)).
 
-with V_k = 0 for k <= 0. The offer x is accepted iff x > theta_n, so a
-non-positive reward is never accepted.
-
-Safeguards against Round 3 surprises:
-- A sliding window over recent rewards tracks drift or a regime switch.
-- Lockout and T are read on every call. The recursion length is capped at
-  `horizon_cap`, where the threshold has long converged, so a longer game
-  cannot blow the time budget. A compute-time guard reuses the last threshold
-  if a game ever gets expensive.
-- If T is missing, invalid, or exceeded by t, the horizon is treated as long.
-- Any odd input (non-finite reward, None, wrong types) returns False and never
-  raises.
-
-Only the standard library is used. State resets whenever a new game starts.
+With no other teams this reduces to the Round 2 rule. Standard library only.
 """
 
-from bisect import bisect_left, bisect_right, insort
-from collections import deque
+from bisect import bisect_right, insort
 import math
-import time
 
 
 def _number(value, default):
@@ -38,108 +33,189 @@ def _number(value, default):
     return value if math.isfinite(value) else default
 
 
-class AdaptiveStopping:
-    def __init__(self, warmup=10, window=800, horizon_cap=2000, time_budget=30.0):
-        # warmup: minimum number of observed rewards before any acceptance.
-        # window: number of most recent rewards forming the empirical law
-        #   (None keeps the whole game, which is the Round 2 rule). 800 was picked
-        #   with lab/sim.py: within 0.2 percent of Round 2 on stationary laws and
-        #   2 to 3.5 percent better under drift or a mid-game regime switch.
-        # horizon_cap: cap on the recursion length.
-        # time_budget: seconds of compute per game before the threshold is
-        #   recomputed only every 32nd decision.
+class CollisionAware:
+    def __init__(self, warmup=30, neighbours=25, pooled_neighbours=100, prior_weight=4.0, horizon_cap=2000):
         self.warmup = int(warmup)
-        self.window = None if window is None else max(int(window), 1)
-        self.horizon_cap = max(int(horizon_cap), 2)
-        self.time_budget = float(time_budget)
+        self.k = int(neighbours)
+        self.k_pool = int(pooled_neighbours)
+        self.m = float(prior_weight)
+        self.horizon_cap = int(horizon_cap)
         self.reset()
 
     def reset(self):
-        self.sorted_rewards = []
-        self.recent = deque()
-        self.suffix = [0.0]
-        self.dirty = True
         self.last_t = None
-        self.spent = 0.0
-        self.decisions = 0
-        self.cached = None
+        self.rewards = {}          # round -> reward
+        self.n_teams = None
+        self.flags = []            # per team: {round index of flag: locked}
+        self.scores = []           # per team: {round: score after that round}
+        self.accepts = []          # per team: set of rounds accepted
+        self.last_accept = []      # per team: latest known accepted round
+        self.keys = []             # per team: sorted rewards from free rounds
+        self.labels = []           # per team: 1 if accepted, aligned with keys
+        self.pool_keys, self.pool_labels = [], []
+        self.offset_votes = [0, 0] # lock flag of round u is flag[u - 1 + d], d in {0, 1}
+        self.finalized = 0         # rounds whose uncontested value is recorded
+        self.y_sorted, self.suffix, self.suffix_size = [], [0.0], -1
 
-    def observe(self, reward):
-        if reward is None:
+    # ---------- bookkeeping of other teams ----------
+    def _offset(self):
+        return 0 if self.offset_votes[0] > self.offset_votes[1] else 1
+
+    def _lock(self, j, u):
+        return self.flags[j].get(u - 1 + self._offset())
+
+    def _ingest(self, t, other_scores):
+        r = t - 1
+        if r < 1 or not isinstance(other_scores, (list, tuple)):
             return
-        insort(self.sorted_rewards, reward)
-        self.recent.append(reward)
-        if self.window is not None and len(self.recent) > self.window:
-            old = self.recent.popleft()
-            del self.sorted_rewards[bisect_left(self.sorted_rewards, old)]
-        self.dirty = True
+        if self.n_teams != len(other_scores):
+            if self.n_teams is not None:
+                return  # team list changed mid-game; keep what we have
+            self.n_teams = len(other_scores)
+            n = self.n_teams
+            self.flags = [{} for _ in range(n)]
+            self.scores = [{} for _ in range(n)]
+            self.accepts = [set() for _ in range(n)]
+            self.last_accept = [-10**9] * n
+            self.keys = [[] for _ in range(n)]
+            self.labels = [[] for _ in range(n)]
+        for j, entry in enumerate(other_scores):
+            try:
+                score, locked = entry
+            except (TypeError, ValueError):
+                continue
+            score = _number(score, None)
+            self.flags[j][r] = bool(locked)
+            if score is None:
+                continue
+            self.scores[j][r] = score
+            before = self.scores[j].get(r - 1, 0.0 if r == 1 else None)
+            x = self.rewards.get(r)
+            if before is not None and x is not None and abs(score - before) > 1e-12:
+                # An uncontested acceptance at round r pays exactly x_r.
+                self.accepts[j].add(r)
+                self.last_accept[j] = max(self.last_accept[j], r)
+                # Calibrate which flag index first shows the lock.
+                if self.flags[j].get(r) is True and self.flags[j].get(r - 1) is not True:
+                    self.offset_votes[0] += 1
+        # Votes for offset 1 need the flag of round r, which pairs with a jump at r - 1.
+        for j in range(self.n_teams or 0):
+            if r - 1 in self.accepts[j] and self.flags[j].get(r) is True and self.flags[j].get(r - 1) is not True:
+                self.offset_votes[1] += 1
+        # Rising lock flags reveal acceptances, contested ones included.
+        d = self._offset()
+        for j in range(self.n_teams or 0):
+            for u in (r - d, r + 1 - d):
+                now, prev = self._lock(j, u), self._lock(j, u - 1)
+                if now is True and prev is False:
+                    s = u - 1
+                    if s >= 1:
+                        self.accepts[j].add(s)
+                        self.last_accept[j] = max(self.last_accept[j], s)
+        # Round s = t - 2 is now final for every team under either offset.
+        s = t - 2
+        while self.finalized < s:
+            self.finalized += 1
+            self._finalize(self.finalized)
 
-    def _refresh_suffix(self):
-        if not self.dirty:
+    def _finalize(self, s):
+        x = self.rewards.get(s)
+        if x is None:
             return
-        rewards = self.sorted_rewards
-        suffix = [0.0] * (len(rewards) + 1)
-        running = 0.0
-        for index in range(len(rewards) - 1, -1, -1):
-            running += rewards[index]
-            suffix[index] = running
-        self.suffix = suffix
-        self.dirty = False
+        contested = False
+        for j in range(self.n_teams or 0):
+            accepted = s in self.accepts[j]
+            contested = contested or accepted
+            free = self._lock(j, s)
+            if free is False or (free is None and accepted):
+                label = 1 if accepted else 0
+                i = bisect_right(self.keys[j], x)
+                self.keys[j].insert(i, x)
+                self.labels[j].insert(i, label)
+                i = bisect_right(self.pool_keys, x)
+                self.pool_keys.insert(i, x)
+                self.pool_labels.insert(i, label)
+        insort(self.y_sorted, 0.0 if contested else x)
 
-    def threshold(self, remaining, lockout):
-        """Acceptance threshold with `remaining` rounds left, current one included."""
-        if remaining <= 1 or lockout <= 0 or not self.sorted_rewards:
+    # ---------- acceptance model ----------
+    @staticmethod
+    def _rate(keys, labels, x, k):
+        n = len(keys)
+        if n == 0:
+            return None, 0
+        i = bisect_right(keys, x)
+        lo, hi = max(0, i - k // 2), min(n, i + k // 2)
+        if hi - lo < k:
+            lo, hi = max(0, hi - k), min(n, lo + k)
+        return sum(labels[lo:hi]), hi - lo
+
+    def _clear_probability(self, t, x, lockout):
+        pooled_hits, pooled_n = self._rate(self.pool_keys, self.pool_labels, x, self.k_pool)
+        pooled = (pooled_hits + 0.5) / (pooled_n + 1.0) if pooled_n else 0.5
+        q = 1.0
+        for j in range(self.n_teams or 0):
+            if self.last_accept[j] + lockout >= t:
+                continue  # known to be locked now
+            hits, n = self._rate(self.keys[j], self.labels[j], x, self.k)
+            p = (hits + self.m * pooled) / (n + self.m)
+            q *= 1.0 - min(max(p, 0.0), 1.0)
+        return q
+
+    # ---------- lockout price ----------
+    def _threshold(self, remaining, lockout):
+        values = self.y_sorted
+        count = len(values)
+        if remaining <= 1 or lockout <= 0 or count == 0:
             return 0.0
-        self._refresh_suffix()
-        rewards, suffix = self.sorted_rewards, self.suffix
-        count = len(rewards)
-        inverse = 1.0 / count
+        if self.suffix_size != count:
+            suffix = [0.0] * (count + 1)
+            running = 0.0
+            for i in range(count - 1, -1, -1):
+                running += values[i]
+                suffix[i] = running
+            self.suffix, self.suffix_size = suffix, count
+        suffix, inverse = self.suffix, 1.0 / count
         steps = min(int(remaining), self.horizon_cap)
         gap = lockout + 1
-        values = [0.0] * steps
+        table = [0.0] * steps
         previous = 0.0
         for k in range(1, steps):
-            base = values[k - gap] if k > gap else 0.0
-            theta = previous - base
-            index = bisect_right(rewards, theta)
-            previous += (suffix[index] - theta * (count - index)) * inverse
-            values[k] = previous
-        return values[steps - 1] - (values[steps - gap] if steps > gap else 0.0)
+            theta = previous - (table[k - gap] if k > gap else 0.0)
+            i = bisect_right(values, theta)
+            previous += (suffix[i] - theta * (count - i)) * inverse
+            table[k] = previous
+        return table[steps - 1] - (table[steps - gap] if steps > gap else 0.0)
 
+    # ---------- entry point ----------
     def play(self, reward, lockout, t, T, your_score, other_scores, is_locked):
         try:
-            return self._play(reward, lockout, t, T, is_locked)
+            return self._play(reward, lockout, t, T, other_scores, is_locked)
         except Exception:
             return False
 
-    def _play(self, reward, lockout, t, T, is_locked):
+    def _play(self, reward, lockout, t, T, other_scores, is_locked):
         x = _number(reward, None)
-        t = _number(t, None)
-        if t is None:
-            t = (self.last_t or 0) + 1
-        if self.last_t is not None and (t < self.last_t or t <= 1):
+        t = int(_number(t, (self.last_t or 0) + 1))
+        if self.last_t is not None and (t <= self.last_t or t <= 1):
             self.reset()
         self.last_t = t
-        self.observe(x)
+        if x is not None:
+            self.rewards[t] = x
+        lockout = int(max(0.0, min(_number(lockout, 15.0), 1e6)))
+        self._ingest(t, other_scores)
         if is_locked or x is None or x <= 0:
             return False
         T = _number(T, None)
-        remaining = self.horizon_cap if T is None or t > T else T - t + 1
-        if len(self.sorted_rewards) < self.warmup and remaining > 1:
+        remaining = self.horizon_cap if T is None or t > T else int(T) - t + 1
+        if remaining <= 1:
+            return bool(x * self._clear_probability(t, x, lockout) > 0)
+        if len(self.y_sorted) < self.warmup:
             return False
-        lockout = int(max(0.0, min(_number(lockout, 15.0), 1e6)))
-        self.decisions += 1
-        if self.spent > self.time_budget and self.cached is not None and self.decisions % 32:
-            theta = self.cached
-        else:
-            started = time.perf_counter()
-            theta = self.threshold(max(1, remaining), lockout)
-            self.spent += time.perf_counter() - started
-            self.cached = theta
-        return bool(x > theta)
+        q = self._clear_probability(t, x, lockout)
+        return bool(x * q > self._threshold(remaining, lockout))
 
 
-_policy = AdaptiveStopping()
+_policy = CollisionAware()
 
 
 def play(reward: float, lockout: int, t: int, T: int, your_score: float, other_scores: list[tuple[float, bool]], is_locked: bool) -> bool:
