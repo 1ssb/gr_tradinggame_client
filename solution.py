@@ -1,96 +1,91 @@
-"""Original exponential-reward DP maximizing probability of reaching a target.
+"""Round 2 strategy: distribution-free adaptive optimal stopping.
 
-The score-grid approximation is causal: accepting is compared with skipping
-using only the observed reward and continuation success probabilities.
+The reward law is treated as unknown. Every reward is observed, including
+rounds spent in lockout, so the policy builds the empirical distribution of
+this game's rewards online and plays the finite-horizon optimal rule for that
+empirical law. With n rounds remaining (current round included), lockout L,
+and V_k the value of k remaining rounds while free,
+
+    V_k = V_{k-1} + E[(X - theta_k)^+],   theta_k = V_{k-1} - V_{k-L-1},
+
+with V_k = 0 for k <= 0. The offer x is accepted iff x > theta_n. Since V is
+nondecreasing, theta_n >= 0, so a non-positive reward is never accepted.
+The expectation is the empirical tail mean, evaluated with a sorted sample
+and suffix sums, so one decision costs O(n log m) with m observed rewards.
+
+Only the standard library is used. State resets whenever a new game starts.
 """
 
+from bisect import bisect_right, insort
 import math
-import numpy as np
 
 
-class TargetPolicy:
-    def __init__(self, target=2945.0, spacing=2.0, mean=10.0, horizon=2000, lockout=15):
-        if not all(math.isfinite(x) and x > 0 for x in (target, spacing, mean)):
-            raise ValueError("target, spacing, mean must be positive and finite")
-        if horizon < 1 or lockout < 0:
-            raise ValueError("invalid horizon or lockout")
-        self.target, self.spacing, self.mean = float(target), float(spacing), float(mean)
-        self.horizon, self.lockout = int(horizon), int(lockout)
-        size = int(math.ceil(target / spacing)) + 1
-        if size > 10001 or horizon > 10000:
-            raise ValueError("requested DP exceeds the bounded table size")
-        self.grid = np.arange(size, dtype=np.float64) * spacing
-        self.values = None
-        self.thresholds = None
-        # Exact stationary expected-score threshold used after reaching target,
-        # and as a cheap fallback for noncanonical official harness arguments.
-        low, high = 0.0, max(1.0, float(lockout))
-        for _ in range(48):
-            middle = (low + high) / 2.0
-            if middle < lockout * math.exp(-middle):
-                low = middle
-            else:
-                high = middle
-        self.fallback_threshold = mean * (low + high) / 2.0
+class AdaptiveStopping:
+    def __init__(self, warmup=10, horizon_cap=None):
+        # warmup: minimum number of observed rewards before any acceptance.
+        # horizon_cap: optional cap on the recursion length; the threshold
+        # converges to its stationary value far from the end of the game.
+        self.warmup = int(warmup)
+        self.horizon_cap = horizon_cap
+        self.reset()
 
-    def _convolve(self, row, q, a, b, decay, growth):
-        result = np.empty_like(row)
-        result[0] = 1.0
-        terms = a * row[1:] + b * row[:-1]
-        result[1:] = decay[1:] * (1.0 + np.cumsum(terms * growth[1:]))
-        return result
+    def reset(self):
+        self.sorted_rewards = []
+        self.suffix = [0.0]
+        self.suffix_size = 0
+        self.last_t = None
+        self.last_T = None
 
-    def build(self):
-        if self.values is not None:
+    def observe(self, reward):
+        if math.isfinite(reward):
+            insort(self.sorted_rewards, reward)
+
+    def _refresh_suffix(self):
+        rewards = self.sorted_rewards
+        if self.suffix_size == len(rewards):
             return
-        size = self.grid.size
-        exponent = self.grid / self.mean
-        if exponent[-1] > 650:
-            raise ValueError("target/mean is too large for this grid implementation")
-        q = math.exp(-self.spacing / self.mean)
-        one_minus_q = -math.expm1(-self.spacing / self.mean)
-        a = 1.0 - self.mean / self.spacing * one_minus_q
-        b = self.mean / self.spacing * one_minus_q - q
-        decay, growth = np.exp(-exponent), np.exp(exponent)
-        values = np.zeros((self.horizon + 1, size), dtype=np.float64)
-        thresholds = np.zeros_like(values)
-        values[:, 0] = 1.0
-        log_failure = np.log1p(-decay[1:])
-        for n in range(1, self.horizon + 1):
-            if n <= self.lockout + 1:
-                values[n, 1:] = -np.expm1(n * log_failure)
-                thresholds[n] = self.grid
-                continue
-            previous = values[n - 1]
-            continuation = values[n - self.lockout - 1]
-            inverse = np.interp(previous, continuation[::-1], self.grid[::-1])
-            inverse = np.minimum(self.grid, np.maximum(0.0, inverse))
-            boundary = np.maximum(0.0, self.grid - inverse)
-            convolution = self._convolve(continuation, q, a, b, decay, growth)
-            accepted_tail = np.interp(inverse, self.grid, convolution)
-            row = previous + np.exp(-boundary / self.mean) * (accepted_tail - previous)
-            # Preserve feasible skipping and probability bounds against roundoff.
-            row = np.clip(np.maximum(row, previous), 0.0, 1.0)
-            row[0] = 1.0
-            values[n] = np.minimum.accumulate(row)
-            thresholds[n] = boundary
-        self.values, self.thresholds = values, thresholds
+        suffix = [0.0] * (len(rewards) + 1)
+        running = 0.0
+        for index in range(len(rewards) - 1, -1, -1):
+            running += rewards[index]
+            suffix[index] = running
+        self.suffix = suffix
+        self.suffix_size = len(rewards)
 
-    def play(self, reward: float, lockout: int, t: int, T: int, your_score: float, other_scores: list[tuple[float, bool]], is_locked: bool) -> bool:
+    def threshold(self, remaining, lockout):
+        """Acceptance threshold with `remaining` rounds left, current one included."""
+        if remaining <= 1 or lockout <= 0:
+            return 0.0
+        self._refresh_suffix()
+        rewards, suffix = self.sorted_rewards, self.suffix
+        count = len(rewards)
+        inverse = 1.0 / count
+        steps = remaining if self.horizon_cap is None else min(remaining, int(self.horizon_cap))
+        gap = lockout + 1
+        values = [0.0] * steps
+        previous = 0.0
+        for k in range(1, steps):
+            base = values[k - gap] if k > gap else 0.0
+            theta = previous - base
+            index = bisect_right(rewards, theta)
+            previous += (suffix[index] - theta * (count - index)) * inverse
+            values[k] = previous
+        return values[steps - 1] - (values[steps - gap] if steps > gap else 0.0)
+
+    def play(self, reward, lockout, t, T, your_score, other_scores, is_locked):
+        if self.last_t is not None and (t <= self.last_t or T != self.last_T):
+            self.reset()
+        self.last_t, self.last_T = t, T
+        self.observe(reward)
         if is_locked or not math.isfinite(reward) or reward <= 0:
             return False
-        remaining = max(1, T - t + 1)
-        if lockout <= 0 or remaining <= 1:
-            return True
-        deficit = self.target - your_score
-        if T != self.horizon or lockout != self.lockout or deficit <= 0:
-            return bool(reward >= self.fallback_threshold)
-        self.build()
-        boundary = float(np.interp(deficit, self.grid, self.thresholds[remaining]))
-        return bool(reward >= boundary)
+        remaining = T - t + 1
+        if len(self.sorted_rewards) < self.warmup and remaining > 1:
+            return False
+        return bool(reward > self.threshold(max(1, remaining), max(0, int(lockout))))
 
 
-_policy = TargetPolicy()
+_policy = AdaptiveStopping()
 
 
 def play(reward: float, lockout: int, t: int, T: int, your_score: float, other_scores: list[tuple[float, bool]], is_locked: bool) -> bool:

@@ -4,7 +4,7 @@ import itertools
 import math
 import unittest
 
-from analysis.challenge1_reference import finite_horizon, optimal_stationary
+from rounds.round1.analysis.challenge1_reference import finite_horizon, optimal_stationary
 
 
 def exhaustive_causal_value(rewards, probabilities, horizon, lockout):

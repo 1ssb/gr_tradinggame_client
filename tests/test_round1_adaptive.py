@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 import unittest
 
-from analysis.adaptive_gamma_policy import _Adaptive, _Model, _gamma_q
+from rounds.round1.analysis.adaptive_gamma_policy import _Adaptive, _Model, _gamma_q
 
 
 class AdaptiveCandidateTests(unittest.TestCase):
@@ -100,7 +100,7 @@ class AdaptiveCandidateTests(unittest.TestCase):
             self.assertTrue(all(a >= b - 1e-14 for a, b in zip(losses, losses[1:])))
 
     def test_source_uses_only_standard_library_imports(self):
-        source = (Path(__file__).resolve().parents[1] / "analysis" / "adaptive_gamma_policy.py").read_text()
+        source = (Path(__file__).resolve().parents[1] / "rounds" / "round1" / "analysis" / "adaptive_gamma_policy.py").read_text()
         imports = {alias.name.split(".")[0] for node in ast.walk(ast.parse(source))
                    if isinstance(node, ast.Import) for alias in node.names}
         self.assertEqual(imports, {"bisect", "math"})

@@ -26,7 +26,7 @@ import time
 import numpy as np
 
 
-REPOSITORY = Path(__file__).resolve().parents[1]
+REPOSITORY = Path(__file__).resolve().parents[3]
 ROUNDS = 2000
 LOCKOUT = 15
 FAMILY_NAMES = ("exponential_mean10", "gamma_shape_half", "gamma_shape_two", "uniform_0_20", "rare_tail", "exponential_changepoint")
@@ -231,7 +231,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seeds", type=int, default=8, help="Number of seed indices, starting at zero")
     parser.add_argument("--output", type=Path, default=REPOSITORY / "artifacts" / "challenge1_benchmark.json")
-    parser.add_argument("--solution", type=Path, default=REPOSITORY / "solution.py")
+    parser.add_argument("--solution", type=Path, default=REPOSITORY / "rounds" / "round1" / "solution.py")
     parser.add_argument("--families", nargs="+", choices=FAMILY_NAMES, default=list(FAMILY_NAMES))
     parser.add_argument("--include-readme-example", action="store_true")
     args = parser.parse_args()
